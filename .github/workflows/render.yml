@@ -1,0 +1,142 @@
+# Renders the donkey heist Minecraft short (engines/minecraft, composition DonkeyHeist) in parallel chunks.
+# Mojang textures and sounds are NOT in the repo: each job downloads the official 26.1.1 client jar and extracts the textures;
+# the merge job downloads the few sound effects it uses from Mojang's asset servers (synthesised stand-ins if that fails).
+# Output: 1080x1920, 60fps, captions drawn into every frame in the game font (nothing to burn in later), voice + sound effects mixed in, <= max_mb, default 30 MB (2-pass bitrate cap, resolution kept).
+# Repo root holds only project.zip + this file; EVERY job unzips project.zip first, from the repo root.
+name: Render Donkey Heist short
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames: { description: "output frames per parallel job (5340 total @60fps; 267 = 20 jobs, the maximum)", default: "267" }
+      max_mb: { description: "largest size of the final mp4 in MB (raise to 60 for a sharper 60fps picture)", default: "30" }
+      light_backdrop: { description: "light backdrop: no far mountains, few far trees (a little faster); leave unticked unless frames time out", type: boolean, default: false }
+env:
+  MC_VERSION: "26.1.1"
+  ME: claude-shorts-skills-main/engines/minecraft   # where project.zip unpacks (relative to the repo root)
+  OUT_TOTAL: "5340"   # 60fps output frames = 89.0 s (2670 key frames at 30fps)
+  OUT_FPS: "60"       # must match the DonkeyHeist composition in src/Root.tsx
+  AUDIO: out/mix.wav  # built by the merge job: voice + sound effects
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: { matrix: "${{ steps.m.outputs.matrix }}" }
+    steps:
+      - id: m
+        run: |
+          python3 - >>"$GITHUB_OUTPUT" <<PY
+          import json, math
+          t = int("${{ env.OUT_TOTAL }}")
+          c = max(int("${{ inputs.chunk_frames }}" or 267), math.ceil(t / 20))   # never more than 20 jobs
+          print("matrix=" + json.dumps({"include": [{"idx": i, "start": s, "end": min(s + c, t)} for i, s in enumerate(range(0, t, c))]}))
+          PY
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy: { fail-fast: false, max-parallel: 20, matrix: "${{ fromJson(needs.plan.outputs.matrix) }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q project.zip
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core python3-pil python3-numpy
+      - run: npm ci || npm install
+        working-directory: ${{ env.ME }}
+      - name: Official Mojang client jar -> textures
+        working-directory: ${{ env.ME }}
+        run: |
+          M=$(curl -fsSL https://piston-meta.mojang.com/mc/game/version_manifest_v2.json | python3 -c "import sys,json;print([v['url'] for v in json.load(sys.stdin)['versions'] if v['id']=='$MC_VERSION'][0])")
+          J=$(curl -fsSL "$M" | python3 -c "import sys,json;print(json.load(sys.stdin)['downloads']['client']['url'])")
+          curl -fsSL "$J" -o "$RUNNER_TEMP/client.jar"
+          python3 -I tools/mc_extract.py --jar "$RUNNER_TEMP/client.jar"
+      - name: Stage the valley set, skin, HUD, plan and direction (stops here if any file the scene fetches is missing)
+        working-directory: ${{ env.ME }}
+        run: MC_JAR="$RUNNER_TEMP/client.jar" python3 scripts/donkey/build.py
+      - name: Backdrop check (and optional light backdrop)
+        working-directory: ${{ env.ME }}
+        env: { LIGHT: "${{ inputs.light_backdrop }}" }
+        run: |
+          python3 - <<'PY'
+          import json, os
+          f = "public/mc-preview/donkey/valley/backdrop.json"
+          b = json.load(open(f))
+          if os.environ.get("LIGHT") == "true":
+              b.update(hills=3, mountains=0, trees=0.1)
+              json.dump(b, open(f, "w"))
+          print("backdrop.json:", b)
+          PY
+      - run: npx remotion browser ensure
+        working-directory: ${{ env.ME }}
+      - name: Render frames ${{ matrix.start }}-${{ matrix.end }} (2 processes)
+        working-directory: ${{ env.ME }}
+        env: { COMP: DonkeyHeist }
+        run: |
+          pids=()
+          for k in 0 1; do
+            node scripts/ci/render_frames.mjs $k 2 ${{ matrix.start }} ${{ matrix.end }} > "render_$k.log" 2>&1 &
+            pids+=($!)
+          done
+          rc=0
+          for p in "${pids[@]}"; do wait "$p" || rc=$?; done
+          for k in 0 1; do
+            echo "=== process $k: last lines (404 noise removed) ==="
+            grep -v -e "backdrop.json" -e "Failed to load resource" "render_$k.log" | tail -25
+          done
+          if [ "$rc" -ne 0 ]; then echo "::error::a render process failed with exit code $rc (see the last lines above)"; exit "$rc"; fi
+          test "$(ls out/frames | wc -l)" -eq $(( ${{ matrix.end }} - ${{ matrix.start }} ))
+      - name: Encode chunk
+        working-directory: ${{ env.ME }}
+        run: |
+          ffmpeg -y -v error -framerate "$OUT_FPS" -start_number ${{ matrix.start }} -i out/frames/f%05d.png \
+            -frames:v $(( ${{ matrix.end }} - ${{ matrix.start }} )) -c:v libx264 -preset veryfast -crf 12 -pix_fmt yuv420p chunk.mp4
+      - uses: actions/upload-artifact@v4
+        with: { name: "chunk-${{ matrix.idx }}", path: claude-shorts-skills-main/engines/minecraft/chunk.mp4, retention-days: 3 }
+  merge:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q project.zip
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core python3-numpy
+      - uses: actions/download-artifact@v4
+        with: { path: claude-shorts-skills-main/engines/minecraft/chunks, pattern: "chunk-*" }
+      - name: Sound effects + voice mix
+        working-directory: ${{ env.ME }}
+        run: |
+          mkdir -p out
+          python3 scripts/donkey/fetch_sounds.py || echo "::warning::sound download failed, using stand-ins"
+          python3 scripts/donkey/mix_audio.py projects/donkey/voice.mp3 "$AUDIO"
+      - name: Concat, check frames, audio, size cap
+        working-directory: ${{ env.ME }}
+        env: { MAX_MB: "${{ inputs.max_mb || 30 }}" }
+        run: |
+          set -e
+          for d in $(ls chunks | sort -t- -k2 -n); do echo "file '$PWD/chunks/$d/chunk.mp4'"; done > list.txt
+          ffmpeg -y -v error -f concat -safe 0 -i list.txt -c copy raw.mp4
+          N=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 raw.mp4)
+          echo "raw frames: $N (expected $OUT_TOTAL)"; test "$N" -eq "$OUT_TOTAL"
+          B=$(ffmpeg -hide_banner -nostats -i raw.mp4 -vf "scale=270:-2,blackdetect=d=0.01:pic_th=0.92:pix_th=0.05" -an -f null - 2>&1 | grep -o "black_start:[0-9.]*" | sed "s/black_start://" | tr "\n" " " || true)
+          if [ -n "$B" ]; then echo "::warning::black frames at (s): $B"; else echo "no black frames"; fi
+          V="fade=t=out:st=88.7:d=0.3:color=black"; DUR=$(python3 -c "print($OUT_TOTAL/$OUT_FPS)")
+          enc() { ffmpeg -y -v error -i raw.mp4 -i "$AUDIO" -vf "$V" -map 0:v -map 1:a -c:a aac -b:a 128k -shortest -movflags +faststart "$@"; }
+          enc -c:v libx264 -preset slow -crf 16 -pix_fmt yuv420p -r "$OUT_FPS" donkey-heist.mp4
+          if [ $(stat -c%s donkey-heist.mp4) -gt $(( MAX_MB * 1000000 )) ]; then
+            BR=$(python3 -c "print(int($MAX_MB*0.95e6*8/$DUR/1000-128))")
+            ffmpeg -y -v error -i raw.mp4 -vf "$V" -c:v libx264 -preset slow -b:v ${BR}k -pass 1 -an -pix_fmt yuv420p -r "$OUT_FPS" -f null /dev/null
+            ffmpeg -y -v error -i raw.mp4 -i "$AUDIO" -vf "$V" -map 0:v -map 1:a -c:v libx264 -preset slow -b:v ${BR}k -pass 2 -pix_fmt yuv420p -r "$OUT_FPS" -c:a aac -b:a 128k -shortest -movflags +faststart donkey-heist.mp4
+          fi
+          ls -l donkey-heist.mp4
+          ffprobe -v error -show_entries stream=codec_type,width,height,r_frame_rate,duration -of csv donkey-heist.mp4
+          F=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 donkey-heist.mp4)
+          echo "final frames: $F (expected $OUT_TOTAL)"
+          D=$(( F > OUT_TOTAL ? F - OUT_TOTAL : OUT_TOTAL - F ))
+          if [ "$D" -gt 2 ]; then echo "::error::final frame count off by $D"; exit 1; fi
+          if [ "$D" -gt 0 ]; then echo "::warning::final frame count off by $D (tolerated)"; fi
+          test $(stat -c%s donkey-heist.mp4) -le $(( MAX_MB * 1000000 ))
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: donkey-heist, path: claude-shorts-skills-main/engines/minecraft/donkey-heist.mp4, if-no-files-found: warn }
